@@ -1,0 +1,190 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>PDF compressor QA harness</title>
+<!-- Same load order as the real page (CONTRACT.md). Served from /test/, so paths go up one level. -->
+<script src="../lib/pdf-lib.min.js"></script>
+<script src="../lib/pdf.min.js"></script>
+<script>
+  window.pdfjsLib.GlobalWorkerOptions.workerSrc = '../lib/pdf.worker.min.js';
+  window.__loadErrors = [];
+  window.addEventListener('error', function (e) { window.__loadErrors.push(String(e.message || e)); });
+</script>
+<script src="../src/recompress.js" onerror="window.__loadErrors.push('missing src/recompress.js')"></script>
+<script src="../src/rasterize.js" onerror="window.__loadErrors.push('missing src/rasterize.js')"></script>
+</head>
+<body>
+<pre id="log">harness loaded</pre>
+<script>
+(function () {
+  'use strict';
+  var LEVELS = [0, 0.5, 1];
+  var TIMEOUT_MS = 180000;
+
+  function withTimeout(p, ms, what) {
+    return Promise.race([p, new Promise(function (_, rej) {
+      setTimeout(function () { rej(new Error('TIMEOUT after ' + ms + 'ms: ' + what)); }, ms);
+    })]);
+  }
+  function errInfo(e) {
+    if (e == null) return { message: String(e) };
+    return { message: String(e && e.message || e), stack: e && e.stack ? String(e.stack).split('\n').slice(0, 6).join('\n') : '' };
+  }
+
+  // Open a PDF with pdf.js (copy bytes: pdf.js transfers/detaches the buffer).
+  async function openPdf(bytes) {
+    var task = pdfjsLib.getDocument({ data: bytes.slice(), isEvalSupported: false });
+    return withTimeout(task.promise, 60000, 'pdf.js open');
+  }
+
+  async function pageSizes(pdf) {
+    var out = [];
+    for (var i = 1; i <= pdf.numPages; i++) {
+      var p = await pdf.getPage(i);
+      var vp = p.getViewport({ scale: 1 });   // includes /Rotate
+      out.push([Math.round(vp.width * 100) / 100, Math.round(vp.height * 100) / 100]);
+    }
+    return out;
+  }
+
+  // Render page 1 to a small grayscale-ish RGB array for visual comparison.
+  async function renderThumb(pdf, width) {
+    var page = await pdf.getPage(1);
+    var vp0 = page.getViewport({ scale: 1 });
+    var vp = page.getViewport({ scale: width / vp0.width });
+    var c = document.createElement('canvas');
+    c.width = Math.max(1, Math.round(vp.width)); c.height = Math.max(1, Math.round(vp.height));
+    var g = c.getContext('2d');
+    g.fillStyle = '#fff'; g.fillRect(0, 0, c.width, c.height);
+    await withTimeout(page.render({ canvasContext: g, viewport: vp }).promise, 60000, 'render page 1');
+    return { w: c.width, h: c.height, data: g.getImageData(0, 0, c.width, c.height).data };
+  }
+  function meanAbsDiff(a, b) {
+    if (!a || !b || a.w !== b.w || a.h !== b.h) return null;
+    var s = 0, n = 0;
+    for (var i = 0; i < a.data.length; i += 4) {
+      s += Math.abs(a.data[i] - b.data[i]) + Math.abs(a.data[i + 1] - b.data[i + 1]) + Math.abs(a.data[i + 2] - b.data[i + 2]);
+      n += 3;
+    }
+    return Math.round(s / n * 10) / 10;
+  }
+
+  async function validate(out, orig) {
+    var v = { ok: false, problems: [] };
+    if (!(out instanceof Uint8Array)) { v.problems.push('output is not a Uint8Array (' + Object.prototype.toString.call(out) + ')'); return v; }
+    var head = String.fromCharCode.apply(null, out.subarray(0, 5));
+    if (head !== '%PDF-') v.problems.push('output does not start with %PDF- (got ' + JSON.stringify(head) + ')');
+    var pdf;
+    try { pdf = await openPdf(out); } catch (e) { v.problems.push('pdf.js cannot open output: ' + errInfo(e).message); return v; }
+    try {
+      if (pdf.numPages !== orig.pageCount) v.problems.push('page count ' + pdf.numPages + ' != original ' + orig.pageCount);
+      var sizes = await pageSizes(pdf);
+      for (var i = 0; i < Math.min(sizes.length, orig.sizes.length); i++) {
+        var a = sizes[i], b = orig.sizes[i];
+        if (Math.abs(a[0] - b[0]) > 1 || Math.abs(a[1] - b[1]) > 1) {
+          v.problems.push('page ' + (i + 1) + ' size ' + a.join('x') + ' != original ' + b.join('x'));
+          if (v.problems.length > 6) break;
+        }
+      }
+      try {
+        var th = await renderThumb(pdf, 120);
+        v.diff = meanAbsDiff(th, orig.thumb);
+        if (v.diff != null && v.diff > 35) v.problems.push('page 1 looks very different from original (mean abs pixel diff ' + v.diff + '/255)');
+      } catch (e) { v.problems.push('page 1 render threw: ' + errInfo(e).message); }
+    } finally { try { pdf.destroy(); } catch (e) {} }
+    v.ok = v.problems.length === 0;
+    return v;
+  }
+
+  async function runEngine(name, bytes, orig) {
+    var E = window[name];
+    var res = { engine: name, present: !!E, prepare: null, levels: {} };
+    if (!E || typeof E.prepare !== 'function' || typeof E.build !== 'function') { res.skipped = 'engine missing'; return res; }
+    var input = bytes.slice();
+    var progress = { calls: 0, bad: 0, last: null };
+    function onProgress(f, label) {
+      progress.calls++; progress.last = [f, label];
+      if (typeof f !== 'number' || !(f >= 0 && f <= 1.0001)) progress.bad++;
+    }
+    var t0 = performance.now(), ctx;
+    try {
+      ctx = await withTimeout(E.prepare(input, onProgress), TIMEOUT_MS, name + '.prepare');
+      res.prepare = { ms: Math.round(performance.now() - t0), info: ctx ? ctx.info : null, returnedNull: ctx == null };
+    } catch (e) {
+      res.prepare = { ms: Math.round(performance.now() - t0), error: errInfo(e) };
+      return res;
+    }
+    res.inputDetached = input.byteLength === 0;
+    if (ctx == null) { res.skipped = 'prepare returned null'; return res; }
+    for (var li = 0; li < LEVELS.length; li++) {
+      var lv = LEVELS[li], r = {};
+      var t1 = performance.now();
+      try {
+        var out = await withTimeout(E.build(ctx, lv, onProgress), TIMEOUT_MS, name + '.build(' + lv + ')');
+        r.ms = Math.round(performance.now() - t1);
+        if (out == null) { r.returnedNull = true; }
+        else {
+          r.size = out.byteLength;
+          r.valid = await validate(out, orig);
+        }
+      } catch (e) {
+        r.ms = Math.round(performance.now() - t1);
+        r.error = errInfo(e);
+      }
+      res.levels[String(lv)] = r;
+    }
+    res.progress = progress;
+    try { if (typeof E.dispose === 'function') E.dispose(ctx); } catch (e) { res.disposeError = errInfo(e); }
+    return res;
+  }
+
+  window.runSample = async function (url, engines) {
+    var result = { url: url, loadErrors: window.__loadErrors.slice() };
+    var resp = await fetch(url);
+    var bytes = new Uint8Array(await resp.arrayBuffer());
+    result.size = bytes.byteLength;
+    var orig = null;
+    try {
+      var pdf = await openPdf(bytes);
+      orig = { pageCount: pdf.numPages, sizes: await pageSizes(pdf) };
+      try { orig.thumb = await renderThumb(pdf, 120); } catch (e) { orig.thumbError = errInfo(e).message; }
+      pdf.destroy();
+      result.orig = { pageCount: orig.pageCount, sizes: orig.sizes.slice(0, 3) };
+    } catch (e) {
+      result.origOpenError = errInfo(e).message;   // e.g. not_a_pdf.pdf
+    }
+    result.engines = {};
+    for (var i = 0; i < engines.length; i++) {
+      var name = engines[i];
+      if (!orig) {
+        // Not openable: engines must fail gracefully (prepare -> null, or throw a clean error for Rasterize).
+        var E = window[name];
+        if (!E) { result.engines[name] = { engine: name, present: false, skipped: 'engine missing' }; continue; }
+        var t0 = performance.now(), r = { engine: name, present: true, badInput: true };
+        try {
+          var c = await withTimeout(E.prepare(bytes.slice()), 60000, name + '.prepare(bad input)');
+          r.prepare = { ms: Math.round(performance.now() - t0), returnedNull: c == null, info: c ? c.info : null };
+        } catch (e) { r.prepare = { ms: Math.round(performance.now() - t0), error: errInfo(e) }; }
+        result.engines[name] = r;
+        continue;
+      }
+      result.engines[name] = await runEngine(name, bytes, orig);
+    }
+    return result;
+  };
+
+  // Rasterize.thumb smoke test
+  window.thumbTest = async function (url) {
+    if (!window.Rasterize || typeof Rasterize.thumb !== 'function') return { skipped: true };
+    var bytes = new Uint8Array(await (await fetch(url)).arrayBuffer());
+    try {
+      var c = await withTimeout(Rasterize.thumb(bytes, 0, 200), 60000, 'thumb');
+      return { ok: c instanceof HTMLCanvasElement && c.width > 0, w: c && c.width, h: c && c.height, inputDetached: bytes.byteLength === 0 };
+    } catch (e) { return { error: errInfo(e) }; }
+  };
+  window.harnessReady = true;
+})();
+</script>
+</body>
+</html>
